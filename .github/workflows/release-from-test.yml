@@ -1,0 +1,110 @@
+              check(p.is_file() and not p.is_symlink(), f"Not a regular file: {relative}")
+              return p.read_text(encoding="utf-8")
+
+          def write(relative, value):
+              p = prod / relative
+              check(not p.is_symlink(), f"Unsafe target: {relative}")
+              p.parent.mkdir(parents=True, exist_ok=True)
+              p.write_text(value, encoding="utf-8")
+
+          pfiles, tfiles = tracked(prod), tracked(test)
+          config = "src/firebase.js"
+          check(config in pfiles and config in tfiles, "Missing Firebase module")
+          pconfig, tconfig = read(prod, config), read(test, config)
+          check(re.search(r'projectId\s*:\s*["\']promo-planner-fc38a["\']', pconfig),
+                "Production Firebase project ID does not match")
+          check(re.search(r'projectId\s*:\s*["\']promo-planner-test["\']', tconfig),
+                "Test Firebase project ID does not match")
+
+          # Never copy TEST's Firebase credentials, database target or auth configuration.
+          # Changes to this module must be reviewed separately.
+          roots = {"index.html", "styles.css", "package.json"}
+          def app_source(path):
+              return path in roots or bool(re.fullmatch(r"src/(?:[\w.-]+/)*[\w.-]+\.js", path))
+
+          check(roots | {"src/data.js", config, "src/main.js"} <= tfiles,
+                "TEST is missing required source files")
+          missing = sorted(p for p in pfiles if app_source(p) and p not in tfiles)
+          check(not missing, "Production source absent from TEST; review manually: " + ", ".join(missing))
+          unsupported = sorted(p for p in tfiles if p.startswith("src/") and not app_source(p))
+          check(not unsupported, "New unsupported source files; review manually: " + ", ".join(unsupported))
+
+          # data.js contains real localStorage key names; keep them exactly as in PROD.
+          data = read(test, "src/data.js")
+          original = read(prod, "src/data.js")
+          keys = {
+              "STORE": "promo-planner-v2",
+              "LEFT_STORE": "promo-planner-left-width",
+              "USER_STORE": "promo-planner-user-v1",
+          }
+          for key, prod_value in keys.items():
+              pattern = re.compile(
+                  rf"(?m)^export\s+const\s+{key}\s*=\s*(['\"])([^'\"]+)\1\s*;"
+              )
+              pm, tm = list(pattern.finditer(original)), list(pattern.finditer(data))
+              check(len(pm) == len(tm) == 1, "Unexpected storage key structure: " + key)
+              check(pm[0].group(2) == prod_value and tm[0].group(2) == "test-" + prod_value,
+                    "Unexpected storage key value: " + key)
+              data = pattern.sub(lambda _: pm[0].group(0), data, count=1)
+
+          # Remove only the known TEST label; carry across other HTML edits.
+          html = read(test, "index.html")
+          prod_html = read(prod, "index.html")
+          title = r"<title>Promo Planner</title>"
+          check(prod_html.count(title) == 1, "Unexpected PROD title; review manually")
+          html, n = re.subn(r"<title>Promo Planner\s+[—–-]\s+TEST</title>", title, html)
+          check(n == 1, "Unexpected TEST title; review manually")
+          html, n = re.subn(r"<div\b[^>]*>\s*TEST\s+[—–-]\s+Тестовая версия\s*</div>", "", html)
+          check(n == 1, "Unexpected TEST banner; review manually")
+
+          overrides = {"src/data.js": data, "index.html": html}
+          for path in sorted(p for p in tfiles if app_source(p) and p != config):
+              value = overrides[path] if path in overrides else read(test, path)
+              check("promo-planner-test" not in value and "test-promo-planner" not in value,
+                    "Test environment marker found in " + path)
+              write(path, value)
+
+          check(read(prod, config) == pconfig, "Production Firebase configuration changed")
+          json.loads(read(prod, "package.json"))
+          print("Protected Firebase config and all three production storage keys.")
+          PY
+
+          # Syntax only: do not execute application code from TEST.
+          while IFS= read -r -d '' module; do
+            node --check "$module"
+          done < <(find src -type f -name '*.js' -print0)
+          git diff --exit-code -- src/firebase.js
+          git add -- index.html styles.css package.json src
+          git diff --cached --check
+
+          {
+            echo "## TEST → PROD"
+            echo ""
+            echo "Source: [TEST commit ${test_sha:0:12}](https://github.com/pshitov-gif/promo-planner-test/commit/$test_sha)"
+            echo ""
+            echo "Production Firebase configuration is preserved. No databases or existing plans were accessed."
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if git diff --cached --quiet; then
+            echo "No changes to promote." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          release="release/test-${test_sha:0:12}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$release"
+          git commit -m "Prepare TEST release ${test_sha:0:12}"
+          git push origin "HEAD:refs/heads/$release"
+
+          {
+            echo "### [Review changes and create pull request](https://github.com/pshitov-gif/promo-planner/compare/main...$release?expand=1)"
+            echo ""
+            echo "Review all files before clicking Create pull request and Merge. Nothing was merged into main."
+            echo ""
+            echo "Changed files:"
+            echo '~~~'
+            git show --stat --oneline HEAD
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
