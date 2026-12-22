@@ -1,3 +1,67 @@
+name: Prepare release from TEST
+
+on:
+  workflow_dispatch:
+    inputs:
+      test_commit:
+        description: 'Optional: exact tested TEST main commit SHA (leave empty for latest)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: promo-planner-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.repository == 'pshitov-gif/promo-planner' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout production main
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - name: Prepare release branch
+        shell: bash
+        env:
+          EXPECTED_TEST_COMMIT: ${{ inputs.test_commit }}
+        run: |
+          set -euo pipefail
+          export TEST_DIR="$RUNNER_TEMP/planner-test"
+
+          git clone --depth 1 --single-branch --branch main \
+            https://github.com/pshitov-gif/promo-planner-test.git "$TEST_DIR"
+          test_sha=$(git -C "$TEST_DIR" rev-parse HEAD)
+          if [[ -n "$EXPECTED_TEST_COMMIT" && "$test_sha" != "$EXPECTED_TEST_COMMIT" ]]; then
+            echo "::error::TEST main is not the requested commit. Recheck TEST before releasing."
+            exit 1
+          fi
+
+          # Copy only application source. Preserve production-specific configuration.
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, re, json, subprocess
+
+          prod = Path.cwd()
+          test = Path(os.environ["TEST_DIR"])
+          def check(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+
+          def tracked(root):
+              output = subprocess.check_output(
+                  ["git", "-C", str(root), "ls-files", "-z"]
+              ).decode()
+              return set(output.rstrip("\0").split("\0"))
+
+          def read(root, relative):
+              p = root / relative
               check(p.is_file() and not p.is_symlink(), f"Not a regular file: {relative}")
               return p.read_text(encoding="utf-8")
 
